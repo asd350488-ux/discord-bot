@@ -1846,6 +1846,11 @@ async def on_ready():
     # 🎓 角色考試系統
     setup_character_test(bot)
 
+    # 🌸 獨立角色合照許願系統（公告、人設許願及開放排程）
+    if not getattr(bot, "_photo_wish_setup", False):
+        setup_photo_wish(bot)
+        bot._photo_wish_setup = True
+
     try:
         synced = await bot.tree.sync()
         print(f"✅ 已同步 {len(synced)} 個 Slash Commands")
@@ -1873,11 +1878,6 @@ async def on_ready():
     if not lottery_checker.is_running():
         lottery_checker.start()
 
-    # 🌸 獨立角色合照許願系統（公告、人設許願及開放排程）
-    if not getattr(bot, "_photo_wish_setup", False):
-        setup_photo_wish(bot)
-        bot._photo_wish_setup = True
-        
 @bot.tree.command(name="審核面板", description="發送入群審核面板")
 async def review_panel(interaction: discord.Interaction):
 
