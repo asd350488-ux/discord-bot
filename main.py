@@ -12,6 +12,7 @@ from systems.mommy_roles import setup_mommy_roles
 from systems.character_exam import setup_character_exam
 from systems.bigsmall import setup_bigsmall
 from systems.duel import setup_duel
+from systems.photo_wish import setup_photo_wish
 from systems.slot import setup_slot
 from config import EXCLUDED_USERS
 from discord import app_commands
@@ -1570,6 +1571,7 @@ async def send_review_message(channel: discord.TextChannel, member: discord.Memb
         "📤 **請將以下資料上傳至此頻道**\n\n"
         "📸 四位媽咪其中一位角色聊天截圖\n\n"
         "📸 C 台 **15 等** 或 T 台 **2 等** 角色聊天截圖\n\n"
+        "📸 B 台角色親密度 **250** 截圖\n\n"
         "📸 四位媽咪IG的「已追蹤截圖」，請注意四位都要追蹤哦！\n\n"
         "════════════════════\n\n"
         "📌 上傳完成後，\n"
@@ -1871,10 +1873,10 @@ async def on_ready():
     if not lottery_checker.is_running():
         lottery_checker.start()
 
-    # 🎞️ 人設圖公告系統
-    if not photo_event_check.is_running():
-        photo_event_check.start()
-        print("✅ photo_event_check 已啟動")
+    # 🌸 獨立角色合照許願系統（公告、人設許願及開放排程）
+    if not getattr(bot, "_photo_wish_setup", False):
+        setup_photo_wish(bot)
+        bot._photo_wish_setup = True
         
 @bot.tree.command(name="審核面板", description="發送入群審核面板")
 async def review_panel(interaction: discord.Interaction):
@@ -1902,7 +1904,8 @@ async def review_panel(interaction: discord.Interaction):
             "════════════════════\n\n"
             "🎮 **角色等級需求**\n\n"
             "✅ C 台角色需達 **15 等**\n"
-            "✅ T 台角色需達 **2 等**\n\n"
+            "✅ T 台角色需達 **2 等**\n"
+            "✅ B 台角色親密度需達 **250**\n\n"
             "📌 **符合其中一項即可，**\n"
             "請提供符合條件角色的聊天截圖。\n\n"
             "════════════════════\n\n"
@@ -2605,163 +2608,6 @@ async def checkin_reminder():
         content=role,
         embed=embed,
     )
-
-# ==========================
-# 🌸 角色合照活動系統
-# ==========================
-
-@tasks.loop(minutes=1)
-async def photo_event_check():
-
-    now = datetime.now(tz)
-
-    month = now.month
-    day = now.day
-    hour = now.hour
-    minute = now.minute
-
-    # ==========================
-    # 🌸 開放活動
-    # ==========================
-    
-    if (
-        day in [2, 16]
-        and hour == 0
-        and minute == 0
-    ):
-        today = now.strftime("%Y-%m-%d")
-
-        c.execute(
-            "SELECT value FROM settings WHERE key=?",
-            ("photo_open",)
-        )
-        row = c.fetchone()
-
-        if row and row["value"] == today:
-            return
-
-        channel = bot.get_channel(1504815515795853432)
-
-        if channel is None:
-            return
-
-        await channel.send(
-            "<@&1504854895826698392>\n\n"
-            "🌸 **角色合照許願活動開始！**\n\n"
-            "✨ **活動規則**\n\n"
-            "・每月僅 **2 日、16 日** 開放許願。\n"
-            "・每人每次僅能許願 **1 隻角色** 的合照。\n"
-            "・每位角色皆會提供 **2 張合照**。\n"
-            "・請耐心等待製作完成。\n"
-            "・其餘許願規則請至活動置頂文章觀看。\n\n"
-            "📢 **活動異動公告**\n"
-            "自 11 月起，因星弦媽咪個人因素及近期事務繁忙，旗下角色的許願活動將暫時停止開放。\n"
-            "未來若恢復開放，屆時會再另行公告。\n\n"
-            "⏰ **本次活動將於隔日 00:00 關閉許願區。**"
-        )
-        # 開放角色合照許願區
-        photo_channel = bot.get_channel(1504820063344267305)
-        photo_role = photo_channel.guild.get_role(1504854895826698392)
-
-        if photo_channel and photo_role:
-
-            overwrite = photo_channel.overwrites_for(photo_role)
-            overwrite.view_channel = True
-
-            await photo_channel.set_permissions(
-                photo_role,
-                overwrite=overwrite
-            )
-            
-        c.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            ("photo_open", today)
-        )
-        conn.commit()
-        
-    # ==========================
-    # 🔒 活動即將結束
-    # ==========================
-
-    if (
-        day in [2, 16]
-        and hour == 23
-        and minute == 30
-    ):
-    
-        today = now.strftime("%Y-%m-%d")
-
-        c.execute(
-            "SELECT value FROM settings WHERE key=?",
-            ("photo_notice",)
-        )
-        row = c.fetchone()
-
-        if row and row["value"] == today:
-            return
-
-        channel = bot.get_channel(1504815515795853432)
-
-        if channel is None:
-            return
-
-        await channel.send(
-            "⏰ **角色合照許願活動即將結束！**\n\n"
-            "<@&1504854895826698392>\n\n"
-            "距離本次角色合照許願活動結束還有 **30 分鐘**。\n\n"
-            "✨ **尚未許願的成員請把握最後機會！**\n\n"
-            "🔒 角色合照許願區將於今日 **00:00** 準時關閉。"
-        )
-        
-        c.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            ("photo_notice", today)
-        )
-        conn.commit()
-        
-    # ==========================
-    # 🚫 關閉角色合照許願區
-    # ==========================
-
-    if (
-        day in [3, 17]
-        and hour == 0
-        and minute == 0
-    ):
-        today = now.strftime("%Y-%m-%d")
-
-        c.execute(
-            "SELECT value FROM settings WHERE key=?",
-            ("photo_close",)
-        )
-        row = c.fetchone()
-
-        if row and row["value"] == today:
-            return
-
-        photo_channel = bot.get_channel(1504820063344267305)
-
-        if photo_channel is None:
-            return
-
-        photo_role = photo_channel.guild.get_role(1504854895826698392)
-
-        if photo_role is None:
-            return
-
-        overwrite = photo_channel.overwrites_for(photo_role)
-        overwrite.view_channel = False
-
-        await photo_channel.set_permissions(
-            photo_role,
-            overwrite=overwrite
-        )
-
-        c.execute(
-            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-            ("photo_close", today)
-        )
-        conn.commit()
 
 # ==========================
 # 🎂 生日系統（Birthday v2）
