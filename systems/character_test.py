@@ -51,10 +51,10 @@ _SETUP_DONE = False
 EXAM_ACCESS_TEST_CHANNEL_ID = 1540572450218320013
 # 🕒 固定時間測試（台灣時間）
 EXAM_ACCESS_TEST_OPEN_AT = TIMEZONE.localize(
-    datetime(2026, 11, 10, 1, 43, 0)
+    datetime(2026, 11, 10, 1, 52, 0)
 )
 EXAM_ACCESS_TEST_CLOSE_AT = TIMEZONE.localize(
-    datetime(2026, 11, 10, 1, 45, 0)
+    datetime(2026, 11, 10, 1, 54, 0)
 )
 # 保留手動測試指令：執行後 3 分鐘還原權限。
 EXAM_ACCESS_TEST_SECONDS = 180
