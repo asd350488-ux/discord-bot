@@ -12,7 +12,7 @@ import random
 import json
 import uuid
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 import pytz
 
 from config import MOMMY_LIST, BOT_ADMINS
@@ -45,21 +45,13 @@ ACTIVE_EXAM_USERS = set()
 _SETUP_DONE = False
 
 # ==========================
-# 🧪 考場頻道權限測試
+# 🌙 考場頻道每月自動開放設定
 # ==========================
 
-EXAM_ACCESS_TEST_CHANNEL_ID = 1540572450218320013
-# 🕒 固定時間測試（台灣時間）
-EXAM_ACCESS_TEST_OPEN_AT = TIMEZONE.localize(
-    datetime(2026, 11, 10, 1, 52, 0)
-)
-EXAM_ACCESS_TEST_CLOSE_AT = TIMEZONE.localize(
-    datetime(2026, 11, 10, 1, 54, 0)
-)
-# 保留手動測試指令：執行後 3 分鐘還原權限。
-EXAM_ACCESS_TEST_SECONDS = 180
-EXAM_ACCESS_TEST_RUNNING = set()
-EXAM_ACCESS_TEST_SNAPSHOT = {}
+EXAM_ACCESS_CHANNEL_ID = 1540572450218320013
+EXAM_ACCESS_OPEN_HOUR = 21
+EXAM_ACCESS_DURATION_HOURS = 1
+EXAM_ACCESS_OPEN_DAYS = (1, 10)
 _SCHEDULED_ACCESS_TASK_STARTED = False
 
 
@@ -132,6 +124,20 @@ def init_character_test_database():
             status TEXT NOT NULL,
             created_at TEXT NOT NULL,
             submitted_at TEXT
+        )
+    """)
+
+    # ==========================
+    # 🔐 自動開放權限還原紀錄
+    # ==========================
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS character_test_access_snapshots (
+            schedule_key TEXT NOT NULL,
+            channel_id INTEGER NOT NULL,
+            user_id TEXT NOT NULL,
+            overwrite_data TEXT,
+            PRIMARY KEY(schedule_key, channel_id, user_id)
         )
     """)
 
@@ -3219,257 +3225,231 @@ class ExamEntryView(View):
 
 
 # ==========================
-# 🧪 考場頻道權限測試
+# 🌙 考場頻道每月自動開放／關閉
 # ==========================
 
-async def run_exam_channel_access_test(bot, guild, interaction):
+def get_next_exam_access_window(now):
+    """取得下一個台灣時間 21:00～22:00 的開放時段。"""
 
-    channel_id = EXAM_ACCESS_TEST_CHANNEL_ID
+    candidates = []
 
-    channel = guild.get_channel(channel_id)
+    for day in EXAM_ACCESS_OPEN_DAYS:
+        candidate = TIMEZONE.localize(
+            datetime(now.year, now.month, day, EXAM_ACCESS_OPEN_HOUR, 0, 0)
+        )
+        close_at = candidate + timedelta(hours=EXAM_ACCESS_DURATION_HOURS)
 
-    if channel is None:
+        if candidate <= now < close_at:
+            return candidate, close_at
+
+        if candidate > now:
+            candidates.append(candidate)
+
+    if candidates:
+        open_at = min(candidates)
+    else:
+        year = now.year
+        month = now.month + 1
+        if month == 13:
+            year += 1
+            month = 1
+        open_at = TIMEZONE.localize(
+            datetime(year, month, EXAM_ACCESS_OPEN_DAYS[0], EXAM_ACCESS_OPEN_HOUR, 0, 0)
+        )
+
+    return open_at, open_at + timedelta(hours=EXAM_ACCESS_DURATION_HOURS)
+
+
+def get_access_snapshot_rows(schedule_key):
+    conn = get_db_connection()
+    rows = conn.execute(
+        """
+        SELECT channel_id, user_id, overwrite_data
+        FROM character_test_access_snapshots
+        WHERE schedule_key = ?
+        """,
+        (schedule_key,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def save_access_snapshot(schedule_key, channel_id, user_id, overwrite):
+    overwrite_data = None
+
+    if overwrite is not None:
+        overwrite_data = json.dumps(
+            overwrite._values,
+            ensure_ascii=False
+        )
+
+    conn = get_db_connection()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO character_test_access_snapshots
+        (schedule_key, channel_id, user_id, overwrite_data)
+        VALUES (?, ?, ?, ?)
+        """,
+        (schedule_key, channel_id, str(user_id), overwrite_data)
+    )
+    conn.commit()
+    conn.close()
+
+
+def delete_access_snapshots(schedule_key):
+    conn = get_db_connection()
+    conn.execute(
+        "DELETE FROM character_test_access_snapshots WHERE schedule_key = ?",
+        (schedule_key,)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_all_access_snapshot_keys():
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT DISTINCT schedule_key FROM character_test_access_snapshots"
+    ).fetchall()
+    conn.close()
+    return [row["schedule_key"] for row in rows]
+
+
+async def restore_exam_channel_access(bot, schedule_key):
+    """依照資料庫保存的原始覆寫還原，避免重啟後遺失還原資料。"""
+
+    rows = get_access_snapshot_rows(schedule_key)
+
+    for row in rows:
+        channel = bot.get_channel(int(row["channel_id"]))
+
+        if channel is None:
+            try:
+                channel = await bot.fetch_channel(int(row["channel_id"]))
+            except discord.HTTPException:
+                continue
+
+        if not isinstance(channel, discord.TextChannel):
+            continue
+
+        member = channel.guild.get_member(int(row["user_id"]))
+
+        if member is None:
+            try:
+                member = await channel.guild.fetch_member(int(row["user_id"]))
+            except discord.HTTPException:
+                continue
 
         try:
-            channel = await bot.fetch_channel(channel_id)
-        except discord.HTTPException:
-            channel = None
-
-    if channel is None or not isinstance(channel, discord.TextChannel):
-
-        await interaction.followup.send(
-            "❌ 找不到指定的考試頻道，請確認頻道 ID 與機器人權限。",
-            ephemeral=True
-        )
-
-        return
-
-    if channel_id in EXAM_ACCESS_TEST_RUNNING:
-
-        await interaction.followup.send(
-            "⚠️ 這個考場目前已有權限測試正在執行。",
-            ephemeral=True
-        )
-
-        return
-
-    round_key = get_cycle_round_key()
-    assignments = get_assignments(round_key)
-
-    if not assignments:
-
-        await interaction.followup.send(
-            "📭 本輪尚未設定考生，沒有可以開放的對象。",
-            ephemeral=True
-        )
-
-        return
-
-    EXAM_ACCESS_TEST_RUNNING.add(channel_id)
-
-    original_overwrites = {}
-    added_members = []
-    failed_members = []
-
-    try:
-
-        for assignment in assignments:
-
-            user_id = int(assignment["user_id"])
-            member = guild.get_member(user_id)
-
-            if member is None:
-
-                try:
-                    member = await guild.fetch_member(user_id)
-                except discord.HTTPException:
-                    failed_members.append(str(user_id))
-                    continue
-
-            # 保存原本的個人頻道權限，測試結束後完整還原。
-            original_overwrites[member.id] = channel.overwrites.get(member)
-
-            try:
-
-                await channel.set_permissions(
-                    member,
-                    view_channel=True,
-                    send_messages=True,
-                    read_message_history=True,
-                    reason="🌙 角色考試頻道自動開放測試"
+            if row["overwrite_data"] is None:
+                previous_overwrite = None
+            else:
+                previous_overwrite = discord.PermissionOverwrite(
+                    **json.loads(row["overwrite_data"])
                 )
 
-                added_members.append(member)
-
-            except discord.HTTPException:
-                failed_members.append(member.display_name)
-
-        if not added_members:
-
-            await interaction.followup.send(
-                "❌ 沒有成功開放任何考生的頻道權限。\n"
-                f"⚠️ 失敗或不在伺服器：**{len(failed_members)}** 位",
-                ephemeral=True
+            await channel.set_permissions(
+                member,
+                overwrite=previous_overwrite,
+                reason="🌙 角色考試自動開放時段結束，還原考生原始權限"
             )
+        except (discord.HTTPException, TypeError, ValueError):
+            continue
 
-            return
-
-        await interaction.followup.send(
-            "✅ **考場頻道已開放！**\n\n"
-            f"🎓 頻道：{channel.mention}\n"
-            f"👥 已開放考生：**{len(added_members)}** 位\n"
-            f"⏰ **{EXAM_ACCESS_TEST_SECONDS // 60} 分鐘後自動關閉考生權限。**\n\n"
-            "📌 這次只調整指定考生的頻道權限，不會建立或刪除頻道。",
-            ephemeral=True
-        )
-
-        await asyncio.sleep(EXAM_ACCESS_TEST_SECONDS)
-
-        removed_count = 0
-        restore_failed = []
-
-        # 還原每位考生測試前的個人覆寫，避免改動原有頻道設定。
-        for member in added_members:
-
-            try:
-
-                previous_overwrite = original_overwrites.get(member.id)
-
-                await channel.set_permissions(
-                    member,
-                    overwrite=previous_overwrite,
-                    reason="🌙 角色考試頻道自動關閉測試"
-                )
-
-                removed_count += 1
-
-            except discord.HTTPException:
-                restore_failed.append(member.display_name)
-
-        summary = (
-            "🔒 **考場頻道測試已結束**\n\n"
-            f"🎓 頻道：{channel.mention}\n"
-            f"🚪 已還原考生權限：**{removed_count}** 位"
-        )
-
-        if restore_failed:
-            summary += (
-                f"\n⚠️ 權限還原失敗：**{len(restore_failed)}** 位"
-            )
-
-        if failed_members:
-            summary += (
-                f"\n📭 開放階段未成功：**{len(failed_members)}** 位"
-            )
-
-        try:
-            await interaction.followup.send(
-                summary,
-                ephemeral=True
-            )
-        except discord.HTTPException:
-            pass
-
-    finally:
-        EXAM_ACCESS_TEST_RUNNING.discard(channel_id)
+    delete_access_snapshots(schedule_key)
 
 
-# ==========================
-# ⏰ 固定時間自動開放／關閉考場
-# ==========================
+async def open_exam_channel_for_candidates(bot, schedule_key):
+    """只開放當期考生，並先保存每位考生原本的個人權限。"""
 
-async def scheduled_exam_channel_access_test(bot):
-
-    """2026/11/10 台灣時間 01:43 開放，01:45 還原考生原權限。"""
-
-    now = datetime.now(TIMEZONE)
-
-    # 若機器人在關閉時間之後才啟動，就不執行這次測試。
-    if now >= EXAM_ACCESS_TEST_CLOSE_AT:
-        return
-
-    # 若在開放時間前啟動，等待至 01:43。
-    if now < EXAM_ACCESS_TEST_OPEN_AT:
-        wait_seconds = (EXAM_ACCESS_TEST_OPEN_AT - now).total_seconds()
-        await asyncio.sleep(wait_seconds)
-
-    # 再次確認尚未超過關閉時間。
-    if datetime.now(TIMEZONE) >= EXAM_ACCESS_TEST_CLOSE_AT:
-        return
-
-    channel = bot.get_channel(EXAM_ACCESS_TEST_CHANNEL_ID)
+    channel = bot.get_channel(EXAM_ACCESS_CHANNEL_ID)
 
     if channel is None:
         try:
-            channel = await bot.fetch_channel(EXAM_ACCESS_TEST_CHANNEL_ID)
+            channel = await bot.fetch_channel(EXAM_ACCESS_CHANNEL_ID)
         except discord.HTTPException:
             return
 
     if not isinstance(channel, discord.TextChannel):
         return
 
-    if channel.id in EXAM_ACCESS_TEST_RUNNING:
-        return
-
-    guild = channel.guild
     round_key = get_cycle_round_key()
     assignments = get_assignments(round_key)
 
     if not assignments:
         return
 
-    EXAM_ACCESS_TEST_RUNNING.add(channel.id)
-    EXAM_ACCESS_TEST_SNAPSHOT.clear()
+    guild = channel.guild
 
-    try:
-        # 01:43：只開放本輪已設定的考生。
-        for assignment in assignments:
-            user_id = int(assignment["user_id"])
-            member = guild.get_member(user_id)
+    for assignment in assignments:
+        user_id = int(assignment["user_id"])
+        member = guild.get_member(user_id)
 
-            if member is None:
-                try:
-                    member = await guild.fetch_member(user_id)
-                except discord.HTTPException:
-                    continue
-
-            # 完整保存個人覆寫，供 01:45 還原。
-            EXAM_ACCESS_TEST_SNAPSHOT[member.id] = (
-                member,
-                channel.overwrites.get(member)
-            )
-
+        if member is None:
             try:
-                await channel.set_permissions(
-                    member,
-                    view_channel=True,
-                    send_messages=True,
-                    read_message_history=True,
-                    reason="🌙 角色考試固定時間自動開放測試（01:43）"
-                )
+                member = await guild.fetch_member(user_id)
             except discord.HTTPException:
                 continue
 
-        # 等待至固定關閉時間 01:45。
+        # 先保存原始權限；若機器人中途重啟，仍可從資料庫還原。
+        save_access_snapshot(
+            schedule_key,
+            channel.id,
+            member.id,
+            channel.overwrites.get(member)
+        )
+
+        try:
+            await channel.set_permissions(
+                member,
+                view_channel=True,
+                send_messages=True,
+                read_message_history=True,
+                reason=f"🌙 角色考試每月自動開放考生頻道（{schedule_key}）"
+            )
+        except discord.HTTPException:
+            continue
+
+
+async def scheduled_exam_channel_access(bot):
+    """每月 1 日及 10 日 21:00 開放考生一小時，22:00 還原。"""
+
+    # 機器人若在上次開放期間關閉，重新啟動後先還原過期的權限快照。
+    now = datetime.now(TIMEZONE)
+    open_at, close_at = get_next_exam_access_window(now)
+    active_schedule_key = None
+
+    if open_at <= now < close_at:
+        active_schedule_key = open_at.strftime("%Y-%m-%d")
+
+    for old_schedule_key in get_all_access_snapshot_keys():
+        if old_schedule_key != active_schedule_key:
+            await restore_exam_channel_access(bot, old_schedule_key)
+
+    while not bot.is_closed():
         now = datetime.now(TIMEZONE)
-        remaining = (EXAM_ACCESS_TEST_CLOSE_AT - now).total_seconds()
+        open_at, close_at = get_next_exam_access_window(now)
+        schedule_key = open_at.strftime("%Y-%m-%d")
+
+        # 若機器人在開放時間前啟動，等待到 21:00。
+        wait_seconds = (open_at - now).total_seconds()
+        if wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
+
+        # 若這個時段已有保存紀錄，代表可能是機器人於開放期間重啟，
+        # 不重複覆寫原始權限，只等待到關閉時間後還原。
+        existing_rows = get_access_snapshot_rows(schedule_key)
+        if not existing_rows:
+            await open_exam_channel_for_candidates(bot, schedule_key)
+
+        remaining = (close_at - datetime.now(TIMEZONE)).total_seconds()
         if remaining > 0:
             await asyncio.sleep(remaining)
 
-        # 01:45：還原每位考生測試前的個人權限。
-        for member, previous_overwrite in EXAM_ACCESS_TEST_SNAPSHOT.values():
-            try:
-                await channel.set_permissions(
-                    member,
-                    overwrite=previous_overwrite,
-                    reason="🌙 角色考試固定時間自動關閉測試（01:45）"
-                )
-            except discord.HTTPException:
-                pass
+        await restore_exam_channel_access(bot, schedule_key)
 
-    finally:
-        EXAM_ACCESS_TEST_SNAPSHOT.clear()
-        EXAM_ACCESS_TEST_RUNNING.discard(channel.id)
+        # 避免關閉後立刻再次計算到同一個時段。
+        await asyncio.sleep(1)
 
 
 # ==========================
@@ -3492,49 +3472,7 @@ def setup_character_test(bot):
     if not _SCHEDULED_ACCESS_TASK_STARTED:
         _SCHEDULED_ACCESS_TASK_STARTED = True
         asyncio.create_task(
-            scheduled_exam_channel_access_test(bot)
-        )
-
-    # ==========================
-    # 🧪 /測試考場開放
-    # ==========================
-
-    @bot.tree.command(
-        name="測試考場開放",
-        description="🧪 立即開放本輪考生進入測試考場，3 分鐘後自動還原權限"
-    )
-    async def test_exam_channel_access(
-        interaction: discord.Interaction
-    ):
-
-        if not is_exam_manager(
-            interaction.user.id
-        ):
-
-            await interaction.response.send_message(
-                "❌ 只有六位管理層可以使用此指令。",
-                ephemeral=True
-            )
-
-            return
-
-        if interaction.guild is None:
-
-            await interaction.response.send_message(
-                "❌ 此指令只能在伺服器內使用。",
-                ephemeral=True
-            )
-
-            return
-
-        await interaction.response.defer(
-            ephemeral=True
-        )
-
-        await run_exam_channel_access_test(
-            bot,
-            interaction.guild,
-            interaction
+            scheduled_exam_channel_access(bot)
         )
 
     # ==========================
