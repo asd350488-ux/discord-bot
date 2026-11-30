@@ -1590,6 +1590,37 @@ async def send_review_message(channel: discord.TextChannel, member: discord.Memb
     )
     message = await channel.send(embed=review_embed, view=ReviewManageView())
 
+    # --------------------------
+    # 🖼️ 發送申請範例圖片（獨立訊息）
+    # --------------------------
+
+    example_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_examples")
+    example_files = [
+        "instagram_xingxian.jpg",
+        "instagram_hana.jpg",
+        "instagram_cixli.jpg",
+        "instagram_hanxin.jpg",
+        "game_intimacy_example.jpg",
+    ]
+
+    try:
+        attachments = [
+            discord.File(os.path.join(example_dir, filename), filename=filename)
+            for filename in example_files
+        ]
+
+        await channel.send(
+            content=(
+                "🖼️ **申請資料範例圖**\n"
+                "以下提供四位媽咪 Instagram 已追蹤畫面，以及遊戲角色資格畫面的範例。"
+                "請依照申請條件提供清楚、完整的截圖唷！"
+            ),
+            files=attachments,
+        )
+
+    except (FileNotFoundError, discord.Forbidden, discord.HTTPException) as e:
+        print(f"⚠️ 發送入群審核範例圖片失敗：{e}")
+
     return message
 
 
