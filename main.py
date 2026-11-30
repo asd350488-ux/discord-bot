@@ -1610,11 +1610,7 @@ async def send_review_message(channel: discord.TextChannel, member: discord.Memb
         ]
 
         await channel.send(
-            content=(
-                "🖼️ **申請資料範例圖**\n"
-                "以下提供四位媽咪 Instagram 已追蹤畫面，以及遊戲角色資格畫面的範例。"
-                "請依照申請條件提供清楚、完整的截圖唷！"
-            ),
+            content="📷 **範例圖如下：**",
             files=attachments,
         )
 
