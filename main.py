@@ -155,6 +155,8 @@ CREATE TABLE IF NOT EXISTS lotteries (
 
     host_id TEXT NOT NULL,
 
+    prize_type TEXT DEFAULT 'custom',
+
     prize_value TEXT NOT NULL,
 
     note TEXT,
@@ -163,7 +165,7 @@ CREATE TABLE IF NOT EXISTS lotteries (
 
     winner_count INTEGER NOT NULL,
 
-    winner_count INTEGER NOT NULL,
+    entry_fee INTEGER DEFAULT 0,
 
     end_time TEXT NOT NULL,
 
@@ -197,6 +199,13 @@ try:
     c.execute("ALTER TABLE lotteries ADD COLUMN message TEXT")
 except sqlite3.OperationalError:
     pass
+
+# 舊資料庫安全補上抽獎類型與付費抽獎金額欄位
+lottery_columns = {row[1] for row in c.execute("PRAGMA table_info(lotteries)").fetchall()}
+if "prize_type" not in lottery_columns:
+    c.execute("ALTER TABLE lotteries ADD COLUMN prize_type TEXT DEFAULT 'custom'")
+if "entry_fee" not in lottery_columns:
+    c.execute("ALTER TABLE lotteries ADD COLUMN entry_fee INTEGER DEFAULT 0")
 
 conn.commit()
 
@@ -403,6 +412,30 @@ class LotteryView(discord.ui.View):
 
         message_id = str(interaction.message.id)
         user_id = str(interaction.user.id)
+
+        # 確認抽獎狀態；付費抽獎需先檢查玩家餘額
+        c.execute(
+            "SELECT prize_type, entry_fee, status FROM lotteries WHERE message_id=?",
+            (message_id,),
+        )
+        lottery_info = c.fetchone()
+        if not lottery_info or lottery_info[2] != "running":
+            await interaction.response.send_message(
+                "🔒 本次抽獎已結束或不存在。", ephemeral=True
+            )
+            return
+
+        prize_type, entry_fee, _ = lottery_info
+        if prize_type == "paid":
+            entry_fee = int(entry_fee or 0)
+            balance = get_money(user_id)
+            if balance < entry_fee:
+                await interaction.response.send_message(
+                    f"❌ 努努幣不足，參加本次抽獎需要 **{entry_fee:,}**，\n"
+                    f"你目前有 **{balance:,}**，還差 **{entry_fee - balance:,}**。",
+                    ephemeral=True,
+                )
+                return
 
         # -------------------------
         # 是否已參加
@@ -702,6 +735,97 @@ class PrizeSelectView(discord.ui.View):
     ):
 
         await interaction.response.send_modal(CustomLotteryModal())
+
+    # -------------------------
+    # 💸 努努幣付費抽獎
+    # -------------------------
+
+    @discord.ui.button(
+        label="💸 努努幣付費抽獎",
+        style=discord.ButtonStyle.success,
+        row=1,
+    )
+    async def paid(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        await interaction.response.send_modal(PaidLotteryModal())
+
+
+# ==========================
+# 🌙 努努幣付費抽獎 Modal
+# ==========================
+
+class PaidLotteryModal(discord.ui.Modal, title="💰 努努幣付費抽獎"):
+
+    prize = discord.ui.TextInput(
+        label="🎁 抽獎名稱", placeholder="例如：限定角色名額", required=True, max_length=100
+    )
+    winners = discord.ui.TextInput(
+        label="👥 中獎人數", placeholder="例如：3", required=True, max_length=3
+    )
+    time = discord.ui.TextInput(
+        label="⏰ 抽獎時間", placeholder="例如：10", required=True, max_length=5
+    )
+    unit = discord.ui.TextInput(
+        label="🕒 時間單位（S/M/H/D）", placeholder="M", required=True, max_length=1
+    )
+    fee = discord.ui.TextInput(
+        label="💰 中獎扣除努努幣", placeholder="例如：5000", required=True, max_length=10
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            winners = int(self.winners.value)
+            duration = int(self.time.value)
+            fee = int(self.fee.value)
+        except ValueError:
+            await interaction.response.send_message(
+                "❌ 中獎人數、時間與扣款金額都必須是數字。", ephemeral=True
+            )
+            return
+
+        if winners < 1 or duration < 1 or fee < 1:
+            await interaction.response.send_message(
+                "❌ 中獎人數、抽獎時間與扣款金額都必須大於 0。", ephemeral=True
+            )
+            return
+
+        unit = self.unit.value.strip().upper()
+        end_time = get_lottery_end_time(duration, unit)
+        if end_time is None:
+            await interaction.response.send_message(
+                "❌ 時間單位只能輸入 S、M、H、D。", ephemeral=True
+            )
+            return
+
+        timestamp = int(end_time.timestamp())
+        embed = discord.Embed(title="💰 努努幣付費抽獎", color=0xF1C40F)
+        embed.add_field(name="🎁 抽獎名稱", value=self.prize.value.strip(), inline=False)
+        embed.add_field(name="👥 中獎人數", value=f"{winners} 人", inline=True)
+        embed.add_field(name="💸 中獎扣款", value=f"每位中獎者 {fee:,} 努努幣", inline=True)
+        embed.add_field(name="👤 主辦人", value=interaction.user.mention, inline=True)
+        embed.add_field(name="⏰ 抽獎截止", value=f"<t:{timestamp}:F>\n<t:{timestamp}:R>", inline=False)
+        embed.add_field(name="📌 狀態", value="🟢 進行中", inline=False)
+        embed.set_footer(text=f"參加前需持有至少 {fee:,} 努努幣；只有確認中獎者才會扣款")
+
+        lottery_message = await interaction.channel.send(
+            content=f"<@&{LOTTERY_PING_ROLE}>", embed=embed, view=LotteryView()
+        )
+        c.execute(
+            """
+            INSERT INTO lotteries (
+                message_id, channel_id, host_id, prize_type, prize_value,
+                winner_count, entry_fee, end_time, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(lottery_message.id), str(interaction.channel.id),
+                str(interaction.user.id), "paid", self.prize.value.strip(),
+                winners, fee, end_time.isoformat(), "running", datetime.now().isoformat(),
+            ),
+        )
+        conn.commit()
+        await interaction.response.send_message("✅ 努努幣付費抽獎建立成功！", ephemeral=True)
 
 
 # ==========================
@@ -3006,22 +3130,62 @@ async def finish_lottery(message_id):
     (channel_id, host_id, prize_type, prize_value, custom_message, winner_count, end_time) = lottery
     end_time = datetime.fromisoformat(end_time)
 
+    # 先鎖定本場抽獎，避免背景檢查與管理員手動結束同時開獎。
+    c.execute(
+        "UPDATE lotteries SET status='processing' WHERE message_id=? AND status='running'",
+        (str(message_id),),
+    )
+    if c.rowcount != 1:
+        conn.commit()
+        return False
+    conn.commit()
+
     c.execute(
         "SELECT user_id FROM lottery_entries WHERE message_id=?",
         (str(message_id),),
     )
     rows = c.fetchall()
 
-    if len(rows) == 0:
-        winners = []
-    elif len(rows) <= winner_count:
-        winners = rows
+    winner_ids = []
+
+    if prize_type == "paid":
+        # 先隨機排列所有參加者；餘額不足者淘汰，接著自動遞補下一位。
+        c.execute(
+            "SELECT entry_fee FROM lotteries WHERE message_id=?",
+            (str(message_id),),
+        )
+        fee_row = c.fetchone()
+        entry_fee = int(fee_row[0] or 0) if fee_row else 0
+        candidates = [str(row[0]) for row in rows]
+        random.shuffle(candidates)
+
+        for candidate_id in candidates:
+            if len(winner_ids) >= winner_count:
+                break
+
+            ensure_user(candidate_id)
+            # 條件式扣款，避免餘額檢查後又被其他指令花掉而產生負數。
+            c.execute(
+                "UPDATE users SET money = money - ? WHERE user_id = ? AND money >= ?",
+                (entry_fee, candidate_id, entry_fee),
+            )
+            if c.rowcount == 1:
+                conn.commit()
+                winner_ids.append(candidate_id)
+            else:
+                conn.commit()
+
     else:
-        winners = random.sample(rows, winner_count)
+        if len(rows) == 0:
+            winner_ids = []
+        elif len(rows) <= winner_count:
+            winner_ids = [str(row[0]) for row in rows]
+        else:
+            winner_ids = [str(row[0]) for row in random.sample(rows, winner_count)]
 
     winner_mentions = []
 
-    for (winner_id,) in winners:
+    for winner_id in winner_ids:
         winner_id = str(winner_id)
         winner_mentions.append(f"<@{winner_id}>")
 
@@ -3029,12 +3193,13 @@ async def finish_lottery(message_id):
             add_money(winner_id, int(prize_value))
 
         await send_lottery_dm(
-            winner_id, host_id, prize_type, prize_value, custom_message
+            winner_id, host_id, prize_type, prize_value, custom_message,
+            entry_fee if prize_type == "paid" else None,
         )
 
     # 先標記結束，避免背景檢查與手動結束重複開獎
     c.execute(
-        "UPDATE lotteries SET status='ended' WHERE message_id=? AND status='running'",
+        "UPDATE lotteries SET status='ended' WHERE message_id=? AND status='processing'",
         (str(message_id),),
     )
     conn.commit()
@@ -3050,6 +3215,11 @@ async def finish_lottery(message_id):
 
     if prize_type == "money":
         prize_text = f"💰 努努幣 {int(prize_value):,}"
+    elif prize_type == "paid":
+        c.execute("SELECT entry_fee FROM lotteries WHERE message_id=?", (str(message_id),))
+        fee_row = c.fetchone()
+        entry_fee = int(fee_row[0] or 0) if fee_row else 0
+        prize_text = f"💸 {prize_value}（中獎者扣除 {entry_fee:,} 努努幣）"
     elif prize_type == "image":
         prize_text = "🎨 隨機風格人設圖"
     elif prize_type == "couple":
@@ -3061,12 +3231,19 @@ async def finish_lottery(message_id):
 
     embed = discord.Embed(title="🎉 Moon Bot 抽獎", color=0xF1C40F)
     embed.add_field(name="🎁 獎品", value=prize_text, inline=False)
-    embed.add_field(name="👥 中獎人數", value=f"{winner_count} 人", inline=True)
+    embed.add_field(name="👥 中獎人數", value=f"{len(winner_ids)} 人", inline=True)
     embed.add_field(name="👤 主辦人", value=f"<@{host_id}>", inline=True)
     embed.add_field(name="⏰ 抽獎截止", value=f"<t:{timestamp}:F>", inline=False)
+    if winner_mentions:
+        winner_result_text = "\n".join(winner_mentions)
+    elif prize_type == "paid" and rows:
+        winner_result_text = "📭 沒有符合餘額資格的中獎者"
+    else:
+        winner_result_text = "📭 本次抽獎無人參加"
+
     embed.add_field(
         name="🏆 中獎者",
-        value="\n".join(winner_mentions) if winner_mentions else "📭 本次抽獎無人參加",
+        value=winner_result_text,
         inline=False,
     )
     embed.add_field(name="📌 狀態", value="🔴 已結束", inline=False)
@@ -3117,6 +3294,7 @@ async def send_lottery_dm(
     prize_type,
     prize_value,
     custom_message=None,
+    entry_fee=None,
 ):
 
     try:
@@ -3145,6 +3323,19 @@ async def send_lottery_dm(
                 "\n\n━━━━━━━━━━━━━━━━━━\n\n"
                 "Moon Bot 已自動將獎勵發放至你的帳戶。\n\n"
                 "可使用 `/錢包` 查看目前餘額。"
+            )
+
+        # -------------------------
+        # 💸 努努幣付費抽獎
+        # -------------------------
+
+        elif prize_type == "paid":
+
+            embed.add_field(name="🎁 抽獎名稱", value=prize_value, inline=False)
+            fee_text = f"{int(entry_fee):,}" if entry_fee is not None else "設定金額"
+            embed.description += (
+                "\n\n━━━━━━━━━━━━━━━━━━\n\n"
+                f"本次中獎已確認，機器人已扣除 {fee_text} 努努幣。"
             )
 
         # -------------------------
