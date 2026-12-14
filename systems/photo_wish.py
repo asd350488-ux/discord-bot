@@ -28,7 +28,7 @@ PHOTO_WISH_PANEL_CHANNEL_ID = 1567478569373007902
 PHOTO_WISH_ANNOUNCEMENT_CHANNEL_ID = 1504815515795853432
 PHOTO_WISH_ROLE_ID = 1504854895826698392
 PHOTO_WISH_TIMEZONE = ZoneInfo("Asia/Taipei")
-PHOTO_WISH_MOMMIES = ["小貓媽咪", "韓馨媽咪", "若曦璃媽咪"]
+PHOTO_WISH_MOMMIES = ["小貓媽咪", "韓馨媽咪"]
 
 # 可透過環境變數指定 Render 持久磁碟路徑；未設定時存在本模組旁。
 _DEFAULT_DB_PATH = Path(__file__).resolve().parent / "photo_wish.sqlite3"
@@ -184,7 +184,7 @@ PANEL_TEXT = r'''# 🌟 角色合照許願活動 🌟
 **二、許願注意事項**
 
 1. 每人每次開放期間限許願一次，無法加開頻道。
-2. 請清楚註明想合照的角色名稱，目前僅限韓馨、小貓、曦璃三位媽咪的崽崽。
+2. 請清楚註明想合照的角色名稱，目前僅限韓馨、小貓兩位媽咪的崽崽。
 3. 請提供自己的角色人設圖，必須附上圖片；若尚未有人設圖，可先至人設許願區申請。
 
 **三、人設圖規範**
